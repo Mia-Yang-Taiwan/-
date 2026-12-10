@@ -56,30 +56,127 @@ async function getAuthHeader() {
   return { ...sbHeaders, "Authorization": `Bearer ${token}` };
 }
 
-// 從 Supabase 讀取一個 key 的 value
-async function sbGet(key) {
+// ── 安全同步（避免多人同時使用時互相覆寫）──────────────────────────────────
+// 資料以整個陣列存放在 warehouse_data 的一個 key 裡。舊做法是無條件覆寫，
+// 兩支手機同時編輯時後存的會蓋掉先存的；存檔失敗時，背景重新整理也會把
+// 本機尚未同步的修改沖掉。現在改成：
+//   1. 讀取時一併記住雲端的 updated_at（版本標記）與內容快照（base）。
+//   2. 寫入時用 PATCH 附帶「updated_at 必須等於 base」的條件；若別的裝置
+//      已先寫入，條件不成立、寫入 0 筆，不會覆寫對方的資料。
+//   3. 發生衝突時抓最新雲端資料，與本機修改做三方合併後再寫入：
+//      兩邊各自新增的都保留；一邊刪除、另一邊沒動的就刪除；
+//      同一筆兩邊都改過的，以雲端已存的為準並提醒使用者。
+//   4. 尚未同步成功的本機修改（dirty）不會被背景重新整理覆蓋，
+//      會在下一次同步／重新連線時自動重試。
+
+// 從 Supabase 讀取一個 key 的整列（value + updated_at）
+// 回傳 { value, updated_at }；雲端尚無此列回傳 null；讀取失敗回傳 { error:true }
+async function sbGetRow(key) {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&select=value`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&select=value,updated_at`, {
       headers: { "apikey": SUPABASE_KEY, "Authorization": headers.Authorization }
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { error: true };
     const data = await res.json();
-    return data.length > 0 ? data[0].value : null;
-  } catch { return null; }
+    return data.length > 0 ? data[0] : null;
+  } catch { return { error: true }; }
 }
 
-// 寫入或更新一個 key
-async function sbSet(key, value) {
+// 條件式寫入：只有雲端版本仍是 baseUpdatedAt 時才寫入
+// 回傳 { ok:true, updated_at } / { ok:false, conflict:true } / { ok:false, error:true }
+async function sbSetConditional(key, value, baseUpdatedAt) {
   try {
     const headers = await getAuthHeader();
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}`, {
-      method: "POST",
-      headers: { ...headers, "Prefer": "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ key, value, updated_at: new Date().toISOString() })
-    });
-    return res.ok;
-  } catch { return false; }
+    // 新的 updated_at 必須比 base 新，避免同毫秒撞版或裝置時鐘誤差
+    const baseMs = baseUpdatedAt ? Date.parse(baseUpdatedAt) : 0;
+    const updatedAt = new Date(Math.max(Date.now(), (isNaN(baseMs) ? 0 : baseMs) + 1)).toISOString();
+    let res;
+    if (baseUpdatedAt) {
+      res = await fetch(
+        `${SUPABASE_URL}/rest/v1/${TABLE}?key=eq.${encodeURIComponent(key)}&updated_at=eq.${encodeURIComponent(baseUpdatedAt)}`,
+        {
+          method: "PATCH",
+          headers: { ...headers, "Prefer": "return=representation" },
+          body: JSON.stringify({ value, updated_at: updatedAt })
+        }
+      );
+    } else {
+      // 雲端尚無此列：只新增、不覆寫（別人先建了就視為衝突，交給合併處理）
+      res = await fetch(`${SUPABASE_URL}/rest/v1/${TABLE}`, {
+        method: "POST",
+        headers: { ...headers, "Prefer": "resolution=ignore-duplicates,return=representation" },
+        body: JSON.stringify({ key, value, updated_at: updatedAt })
+      });
+    }
+    if (!res.ok) return { ok: false, error: true };
+    const data = await res.json().catch(() => []);
+    if (Array.isArray(data) && data.length > 0) {
+      return { ok: true, updated_at: data[0].updated_at || updatedAt };
+    }
+    return { ok: false, conflict: true };
+  } catch { return { ok: false, error: true }; }
+}
+
+// 每種資料的唯一識別：訂單用 uid（舊訂單沒有 uid 時退回 id+time），品項/區域用 id
+function itemKeyFor(storageKey, item) {
+  if (!item || typeof item !== "object") return String(item);
+  if (storageKey === "clinic_orders_v3") return item.uid || (item.id + "|" + item.time);
+  return String(item.id);
+}
+
+function sameItem(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// 三方合併：base = 上次同步的雲端快照，local = 本機修改，remote = 最新雲端
+// 回傳 { merged, conflicts }；conflicts = 同一筆兩邊都改過（或一邊刪一邊改）的筆數
+function mergeArrays(storageKey, base, local, remote) {
+  const baseArr = Array.isArray(base) ? base : [];
+  const localArr = Array.isArray(local) ? local : [];
+  const remoteArr = Array.isArray(remote) ? remote : [];
+  const keyOf = (item) => itemKeyFor(storageKey, item);
+  const baseMap = new Map(baseArr.map(i => [keyOf(i), i]));
+  const localMap = new Map(localArr.map(i => [keyOf(i), i]));
+  const remoteMap = new Map(remoteArr.map(i => [keyOf(i), i]));
+  let conflicts = 0;
+  const merged = [];
+
+  // 以雲端順序為主，套用本機的修改與刪除
+  for (const remoteItem of remoteArr) {
+    const k = keyOf(remoteItem);
+    const baseItem = baseMap.get(k);
+    const localItem = localMap.get(k);
+    if (baseItem === undefined) {
+      // 別人新增的：保留（若本機也新增了同 key 且內容不同，保留雲端版）
+      if (localItem !== undefined && !sameItem(localItem, remoteItem)) conflicts++;
+      merged.push(remoteItem);
+    } else if (localItem === undefined) {
+      // 本機刪除了：雲端沒被改過才真的刪；雲端改過則保留雲端版
+      if (!sameItem(baseItem, remoteItem)) { conflicts++; merged.push(remoteItem); }
+    } else if (sameItem(baseItem, localItem)) {
+      merged.push(remoteItem); // 本機沒動，用雲端版
+    } else if (sameItem(baseItem, remoteItem)) {
+      merged.push(localItem); // 只有本機改，用本機版
+    } else if (sameItem(localItem, remoteItem)) {
+      merged.push(remoteItem); // 兩邊改成一樣
+    } else {
+      conflicts++; merged.push(remoteItem); // 兩邊都改：保留已存入雲端的
+    }
+  }
+
+  // 本機新增的（base 與雲端都沒有）補進來；訂單放最前面維持「最新在上」
+  const additions = [];
+  for (const localItem of localArr) {
+    const k = keyOf(localItem);
+    if (!baseMap.has(k) && !remoteMap.has(k)) additions.push(localItem);
+    else if (baseMap.has(k) && !remoteMap.has(k) && !sameItem(baseMap.get(k), localItem)) {
+      // 別人刪除了、但本機改過：保留本機版，避免修改遺失
+      conflicts++; additions.push(localItem);
+    }
+  }
+  const isOrders = storageKey === "clinic_orders_v3";
+  return { merged: isOrders ? [...additions, ...merged] : [...merged, ...additions], conflicts };
 }
 
 // ── Default Data ─────────────────────────────────────────────────────────────
@@ -247,6 +344,11 @@ const btnPrimary = {
   borderRadius: 12, padding: "13px 0",
   fontSize: 15, fontWeight: 700, cursor: "pointer", width: "100%",
 };
+
+function sameOrder(a, b) {
+  if (a.uid && b.uid) return a.uid === b.uid;
+  return a.id === b.id && a.time === b.time;
+}
 
 function genOrderId(existingOrders) {
   const now = new Date();
@@ -467,28 +569,157 @@ function App() {
     })();
   }, [session]);
 
-  // ── 啟動 / 登入後 從 Supabase 載入資料 ──────────────────────────────────
-  const loadFromCloud = useCallback(async (silent) => {
-    if (!silent) setIsLoading(true);
+  // ── 安全同步狀態 ─────────────────────────────────────────────────────────
+  // baseRef：上次與雲端一致的快照 { value, updated_at }
+  // dirtyRef：本機已修改、尚未成功寫入雲端的最新值（背景刷新不得覆蓋）
+  const baseRef = useRef(null);
+  if (!baseRef.current) {
+    // 首次渲染時以本機內容為 base 快照；若有上次同步紀錄則還原之
+    baseRef.current = {};
+    [[SK_PRODUCTS, products], [SK_ZONES, zones], [SK_ORDERS, orders]].forEach(([key, val]) => {
+      try {
+        const raw = localStorage.getItem(key + "_base");
+        baseRef.current[key] = raw ? JSON.parse(raw) : { value: val, updated_at: null };
+      } catch { baseRef.current[key] = { value: val, updated_at: null }; }
+    });
+  }
+  const dirtyRef = useRef({});
+  const syncingRef = useRef({});
+  const syncTimeouts = useRef({});
+  const loadingRef = useRef(false);
+  const settersRef = useRef({});
+  settersRef.current = { [SK_PRODUCTS]: setProducts, [SK_ZONES]: setZones, [SK_ORDERS]: setOrders };
+  const stateRef = useRef({});
+  stateRef.current = { [SK_PRODUCTS]: products, [SK_ZONES]: zones, [SK_ORDERS]: orders };
+
+  function persistBase(key) {
+    try { localStorage.setItem(key + "_base", JSON.stringify(baseRef.current[key] || null)); } catch {}
+  }
+  function restoreBase(key) {
+    try {
+      const raw = localStorage.getItem(key + "_base");
+      if (raw) baseRef.current[key] = JSON.parse(raw);
+    } catch {}
+  }
+  function markPending(key, pending) {
+    try {
+      if (pending) localStorage.setItem(key + "_pending", "1");
+      else localStorage.removeItem(key + "_pending");
+    } catch {}
+  }
+
+  // 把某個 key 的本機修改寫入雲端；衝突時合併後重試，失敗時保留 dirty 待重試
+  const syncKey = useCallback(async (key) => {
+    if (syncingRef.current[key]) return;
+    if (!(key in dirtyRef.current)) return;
+    syncingRef.current[key] = true;
     setSyncStatus("syncing");
     try {
-      const [cloudProducts, cloudZones, cloudOrders] = await Promise.all([
-        sbGet(SK_PRODUCTS),
-        sbGet(SK_ZONES),
-        sbGet(SK_ORDERS),
-      ]);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const value = dirtyRef.current[key];
+        const base = baseRef.current[key] || { value: null, updated_at: null };
+        const result = await sbSetConditional(key, value, base.updated_at);
+        if (result.ok) {
+          baseRef.current[key] = { value, updated_at: result.updated_at };
+          persistBase(key);
+          if (dirtyRef.current[key] === value) {
+            delete dirtyRef.current[key];
+            markPending(key, false);
+          }
+          setSyncStatus(Object.keys(dirtyRef.current).length ? "syncing" : "synced");
+          if (!(key in dirtyRef.current)) return;
+          continue; // 同步期間又有新修改，繼續寫最新值
+        }
+        if (result.conflict) {
+          const latest = await sbGetRow(key);
+          if (!latest || latest.error) { setSyncStatus("error"); return; }
+          const { merged, conflicts } = mergeArrays(key, base.value, dirtyRef.current[key], latest.value);
+          baseRef.current[key] = { value: latest.value, updated_at: latest.updated_at };
+          persistBase(key);
+          dirtyRef.current[key] = merged;
+          settersRef.current[key](merged);
+          localSave(key, merged);
+          setToast(conflicts > 0
+            ? "偵測到其他裝置的修改，已自動合併（同筆衝突以雲端為準）"
+            : "偵測到其他裝置的修改，已自動合併");
+          continue;
+        }
+        // 網路/伺服器錯誤：保留 dirty，下次背景同步或重新連線時重試
+        setSyncStatus("error");
+        return;
+      }
+      setSyncStatus("error");
+    } finally {
+      syncingRef.current[key] = false;
+    }
+  }, []);
 
-      if (cloudProducts) { setProducts(cloudProducts); localSave(SK_PRODUCTS, cloudProducts); }
-      if (cloudZones)    { setZones(cloudZones);       localSave(SK_ZONES,    cloudZones); }
-      if (cloudOrders)   { setOrders(cloudOrders);     localSave(SK_ORDERS,   cloudOrders); }
+  function debouncedSync(key, value) {
+    localSave(key, value);
+    dirtyRef.current[key] = value;
+    markPending(key, true);
+    clearTimeout(syncTimeouts.current[key]);
+    setSyncStatus("syncing");
+    syncTimeouts.current[key] = setTimeout(() => syncKey(key), 500);
+  }
 
-      setSyncStatus("synced");
+  // ── 啟動 / 登入後 從 Supabase 載入資料 ──────────────────────────────────
+  const loadFromCloud = useCallback(async (silent) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    if (!silent) setIsLoading(true);
+    try {
+      const keys = [SK_PRODUCTS, SK_ZONES, SK_ORDERS];
+      const rows = await Promise.all(keys.map(k => sbGetRow(k)));
+      let hadError = false;
+      keys.forEach((key, i) => {
+        const row = rows[i];
+        if (row && row.error) { hadError = true; return; }
+        if (!baseRef.current[key]) restoreBase(key);
+        // 上次關閉前有未同步的本機修改：視為 dirty，交給 syncKey 合併寫入
+        if (!(key in dirtyRef.current)) {
+          try {
+            if (localStorage.getItem(key + "_pending") === "1" && baseRef.current[key]) {
+              dirtyRef.current[key] = stateRef.current[key];
+            }
+          } catch {}
+        }
+        if (key in dirtyRef.current) {
+          // 本機有未同步修改：不要用雲端資料覆蓋，改走合併寫入
+          if (row && !baseRef.current[key]) {
+            baseRef.current[key] = { value: row.value, updated_at: row.updated_at };
+            persistBase(key);
+          }
+          syncKey(key);
+          return;
+        }
+        if (row) {
+          settersRef.current[key](row.value);
+          localSave(key, row.value);
+          baseRef.current[key] = { value: row.value, updated_at: row.updated_at };
+          persistBase(key);
+        } else if (!baseRef.current[key]) {
+          // 雲端尚無此列：以目前本機內容為 base，之後第一次寫入走新增
+          baseRef.current[key] = { value: stateRef.current[key], updated_at: null };
+          persistBase(key);
+        }
+      });
+      setSyncStatus(hadError ? "error"
+        : Object.keys(dirtyRef.current).length ? "syncing" : "synced");
     } catch {
       setSyncStatus("error");
     } finally {
+      loadingRef.current = false;
       if (!silent) setIsLoading(false);
     }
-  }, []);
+  }, [syncKey]);
+
+  // 重新連線時重試未同步的修改
+  useEffect(() => {
+    const onOnline = () => { Object.keys(dirtyRef.current).forEach(k => syncKey(k)); };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [syncKey]);
 
   useEffect(() => {
     if (session) loadFromCloud(false);
@@ -509,19 +740,7 @@ function App() {
     return () => clearInterval(t);
   }, [session, loadFromCloud]);
 
-  // ── 資料變動時同步到 Supabase + localStorage ──────────────────────────────
-  const syncTimeouts = useRef({});
-
-  function debouncedSync(key, value) {
-    localSave(key, value);
-    clearTimeout(syncTimeouts.current[key]);
-    setSyncStatus("syncing");
-    syncTimeouts.current[key] = setTimeout(async () => {
-      const ok = await sbSet(key, value);
-      setSyncStatus(ok ? "synced" : "error");
-    }, 500);
-  }
-
+  // ── 資料變動時同步到 Supabase + localStorage（debouncedSync 定義於上方）──
   function updateProducts(updater) {
     setProducts(prev => {
       const next = typeof updater === "function" ? updater(prev) : updater;
@@ -584,6 +803,7 @@ function App() {
     const monthLabel = `${now.getMonth() + 1}月`;
     const id = genOrderId(orders);
     const order = {
+      uid: Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       id, monthLabel,
       time: now.toLocaleString("zh-TW", { hour12: false }),
       items: selectedItems.map(i => ({ name: i.name, qty: i.qty, unit: i.unit })),
@@ -612,7 +832,7 @@ function App() {
     const finalItems = editingOrderItems.filter(item => item.qty > 0);
     if (finalItems.length === 0) { setToast("品項數量不可全部為0，如不需此單請直接刪除"); return; }
     updateOrders(prev => prev.map(o =>
-      (o.id === orderToEdit.id && o.time === orderToEdit.time) ? { ...o, items: finalItems } : o
+      sameOrder(o, orderToEdit) ? { ...o, items: finalItems } : o
     ));
     setOrderToEdit(null);
     setToast("訂單內容已更新！");
@@ -620,7 +840,7 @@ function App() {
 
   function handleDeleteOrder() {
     if (!isAdmin) { setToast("僅管理員可刪除訂單"); setOrderToDelete(null); return; }
-    updateOrders(prev => prev.filter(o => !(o.id === orderToDelete.id && o.time === orderToDelete.time)));
+    updateOrders(prev => prev.filter(o => !sameOrder(o, orderToDelete)));
     if (showOrderDetail === (orderToDelete.id + orderToDelete.time)) setShowOrderDetail(null);
     setOrderToDelete(null);
     setToast("訂單已刪除！");
